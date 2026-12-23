@@ -2,13 +2,16 @@
   'use strict';
   if (location.protocol !== 'orpheus:' || location.pathname !== '/app.html' || self !== top) return false;
   const KEY = '__seanNcmRank';
-  const VERSION = '1.1.0';
+  const VERSION = '1.3.0';
   if (window[KEY]?.version === VERSION) return VERSION;
   window[KEY]?.dispose();
   const tables = new Map(), counts = new Map(), attempted = new Set(), pending = new Set();
   const storageKey = 'sean.music.comment-count.v1';
   const day = 86400000;
   let timer, persistTimer, menu, busy = false, stopped = false, blockedUntil = 0;
+  const health = {client:'', changed:false, api:'pending', layout:'pending', order:'pending'};
+  const disabled = new WeakSet();
+  let warning, warningTimer;
   const lifetime = new AbortController();
   const listen = (el, name, fn, capture = false) => el.addEventListener(name, fn, {capture, signal:lifetime.signal});
   const idOf = row => String(row?.data?.id ?? '');
@@ -51,6 +54,25 @@
       lifetime.signal.removeEventListener('abort', cancel);
     }
   }
+  function listRequest(ids) {
+    return request('resource/commentInfo/list?' +
+      new URLSearchParams({resourceType:4,resourceIds:JSON.stringify(ids)}));
+  }
+  async function startup(client, changed) {
+    health.client = client;
+    health.changed = changed;
+    // A fixed public sample checks connectivity even when the home page has no table.
+    const id = '1698603';
+    const sample = await listRequest([id]);
+    const item = Array.isArray(sample?.data) && sample.data.find(x=>String(x?.resourceId)===id);
+    if (number(item?.commentCount)) {
+      remember(id,item.commentCount);
+      for (const s of tables.values()) if (s.ids.has(id)) s.changed = true;
+      health.api='ok';
+    } else if (health.api!=='ok') health.api='offline';
+    schedule();
+    return health.api;
+  }
   function needed(id) {
     return [...tables.values()].some(s => s.root.isConnected && s.ids.has(id));
   }
@@ -67,12 +89,11 @@
         if (ids.length === 50) break;
       }
       if (!ids.length) break;
-      const result = await request('resource/commentInfo/list?' +
-        new URLSearchParams({resourceType:4,resourceIds:JSON.stringify(ids)}));
+      const result = await listRequest(ids);
       if (stopped) break;
       const seen = new Set();
       for (const item of Array.isArray(result?.data) ? result.data : []) {
-        const id = String(item.resourceId);
+        const id = String(item?.resourceId);
         if (ids.includes(id) && number(item.commentCount)) {
           remember(id, item.commentCount);
           seen.add(id);
@@ -85,8 +106,9 @@
         if (stopped || Date.now() < blockedUntil || !needed(id)) break;
         await wait(180);
         const single = await request('v1/resource/comments/R_SO_4_'+id+'?limit=1&offset=0');
-        if (number(single?.total)) remember(id, single.total);
+        if (number(single?.total)) { remember(id, single.total); seen.add(id); }
       }
+      health.api = seen.size ? 'ok' : 'offline';
       for (const s of tables.values()) if (ids.some(id => s.ids.has(id))) s.changed = true;
       schedule();
       if (pending.size) await wait(240);
@@ -143,7 +165,7 @@
     height:10px;background:currentColor;opacity:.5;clip-path:polygon(50% 0,100% 40%,0 40%,50% 0,50% 100%,0 60%,100% 60%,50% 100%)}
   .th.ncr-count[data-active]::after {opacity:1;clip-path:polygon(0 34%,100% 34%,50% 73%)}
   .th.ncr-count[data-active="asc"]::after {transform:rotate(180deg)}
-  .ncr-menu {position:fixed;z-index:2147483646;width:192px;box-sizing:border-box;
+  .ncr-menu {position:fixed;z-index:2147483646;width:218px;box-sizing:border-box;
     padding:5px;border-radius:10px;box-shadow:0 6px 30px #0003;border:1px solid #8883;
     font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;user-select:none}
   .ncr-menu button,.ncr-menu small {display:block;box-sizing:border-box;width:100%;text-align:left;
@@ -169,9 +191,14 @@
       box.append(el);
     }
     add('small', s.progress);
-    add('button','评论从多到少',()=>sort(s,'desc'));
-    add('button','评论从少到多',()=>sort(s,'asc'));
-    add('button','恢复原顺序',()=>sort(s,''));
+    add('small', (health.changed?'检测到新版 ':'网易云音乐 ')+health.client);
+    add('small', (health.api==='ok'?'接口正常':health.api==='pending'?'正在检测':'接口暂不可用')+' · '+
+      (!s.index||s.failed?'仅显示评论':s.checked?'排序已验证':s.mode?'正在核对排序':'原生顺序'));
+    if (s.index && !s.failed) {
+      add('button','评论从多到少',()=>sort(s,'desc'));
+      add('button','评论从少到多',()=>sort(s,'asc'));
+      add('button','恢复原顺序',()=>sort(s,''));
+    }
     add('hr','');
     add('button','刷新本页评论数',()=>{
       s.expand = true;
@@ -183,9 +210,82 @@
     box.style.top = Math.max(8,Math.min(y,innerHeight-box.offsetHeight-8))+'px';
   }
   function release(s) {
-    if (s.index && s.index.sortFn === s.compare) delete s.index.sortFn;
+    if (s.index && s.index.sortFn === s.compare && !Object.isFrozen(s.index)) delete s.index.sortFn;
   }
-  function sort(s, mode) {
+  function notify(text) {
+    if (warning?.isConnected || stopped) return;
+    warning = document.createElement('div');
+    warning.setAttribute('role','status');
+    warning.style.cssText='position:fixed;right:24px;bottom:100px;z-index:2147483646;background:#28282eee;color:#fff;border-radius:10px;padding:10px 14px;font:13px -apple-system,sans-serif;pointer-events:none';
+    warning.textContent = text;
+    document.body.append(warning);
+    warningTimer = setTimeout(()=>warning?.remove(),5000);
+  }
+  function restore(s) {
+    clearTimeout(s.testTimer);
+    s.testTimer=null;
+    release(s);
+    const reset = s.mode && s.api?.sortBy?.id==='num';
+    s.mode='';
+    s.checked=false;
+    if (reset) { try { s.api.setSortBy({off:true}); } catch {} }
+  }
+  function displayOnly(s) {
+    s.failed=true;
+    restore(s);
+    s.index=null;
+    health.order='disabled';
+    notify('评论排序不可用，已保留原列表');
+    schedule();
+  }
+  function disableTable(root) {
+    if (disabled.has(root)) return;
+    disabled.add(root);
+    const s=tables.get(root);
+    if (s) restore(s);
+    tables.delete(root);
+    root.querySelectorAll('.ncr-count').forEach(el=>el.remove());
+    root.style.removeProperty('--ncr-strong');
+    closeMenu();
+    health.layout='disabled';
+    notify('当前列表不兼容，已暂停评论排行');
+  }
+  function audit(s) {
+    if (s.testTimer || s.failed || !s.mode || busy || (pending.size && Date.now()>=blockedUntil)) return;
+    s.testTimer=setTimeout(()=>{
+      s.testTimer=null;
+      if (stopped || !s.root.isConnected || !s.root.offsetWidth || !s.mode || busy || (pending.size && Date.now()>=blockedUntil)) return;
+      try {
+        const rows = [...s.root.querySelectorAll('.tbody .tr[data-log]')].filter(r=>r.querySelector('.td-title'));
+        if (!rows.length) return;
+        const api=model(rows[0])?.api;
+        if (!api?.rows || !s.head?.isConnected || !s.head.offsetWidth) return disableTable(s.root);
+        if (api.sortBy?.id !== 'num') return;
+        for (const row of rows) {
+          const id=song(row);
+          if (!s.ids.has(id)) continue;
+          const el=row.querySelector('.td.ncr-count');
+          if (!el || !el.offsetWidth || el.dataset.song!==id ||
+              (value(id)!=null && el.textContent!==format(value(id)))) return disableTable(s.root);
+        }
+        health.layout='ok';
+        let previous, missing=false;
+        for (const row of api.rows) {
+          const n=value(idOf(row));
+          if (n==null) { missing=true; continue; }
+          if (missing || (previous!=null && (s.mode==='desc' ? n>previous : n<previous))) return displayOnly(s);
+          previous=n;
+        }
+        s.checked=previous!=null;
+        health.order=s.checked?'ok':'pending';
+      } catch { disableTable(s.root); }
+    },300);
+  }
+  function sort(s,mode) {
+    if (s.failed) return;
+    try { applyOrder(s,mode); } catch { displayOnly(s); }
+  }
+  function applyOrder(s, mode) {
     if (!s.root.isConnected || !s.index || !s.api.setSortBy) return;
     if (s.index.sortFn && s.index.sortFn !== s.compare || Object.isFrozen(s.index)) return;
     if (mode) {
@@ -193,6 +293,7 @@
       s.index.sortFn = s.compare;
     } else release(s);
     s.mode = mode;
+    s.checked=false;
     s.changed = false;
     s.api.setSortBy(mode ? {id:'num', flag:mode==='desc'?'forward':'reverse'} : {off:true});
     schedule();
@@ -223,13 +324,14 @@
   }
   function paint(root, tr, rows) {
     const m = model(rows[0]);
-    if (!m?.api?.rows?.length || !valid(song(rows[0]))) return;
+    if (!valid(song(rows[0]))) return;
+    if (!m?.api?.rows?.length) return disableTable(root);
     const s = tables.get(root) || create(root);
     const {api,index,hasMore,scope} = m;
     const replaced = s.index !== index;
     if (replaced) release(s);
     s.api = api;
-    s.index = index && !Object.isFrozen(index) && (!index.sortFn || index.sortFn===s.compare) ? index : null;
+    s.index = !s.failed && index && !Object.isFrozen(index) && (!index.sortFn || index.sortFn===s.compare) ? index : null;
     if (s.source !== api.rows || s.size !== api.rows.length) {
       s.ids = new Set(api.rows.map(idOf).filter(valid));
       s.source = api.rows;
@@ -238,7 +340,7 @@
     if (!s.ids.has(song(rows[0]))) return;
     const duration = rows[0].querySelector('.td-duration');
     const title = rows[0].querySelector('.td-title');
-    if (!duration || !title) return;
+    if (!duration || !title) return disableTable(root);
     s.strong = getComputedStyle(title.querySelector('.title-content') || title).color;
     const color = getComputedStyle(duration.querySelector('span') || duration).color;
     root.style.setProperty('--ncr-strong', s.strong);
@@ -261,22 +363,26 @@
       const n=value(id);
       const label = n == null ? ((pending.has(id)&&Date.now()>=blockedUntil)||busy?'…':'—') : format(n);
       if (cell.textContent !== label) cell.textContent=label;
+      cell.dataset.song=id;
       cell.style.color=color;
       cell.title = n == null ? (label==='…'?'正在读取评论数':'暂无数据，右键「评论」可重试') : n.toLocaleString('zh-CN')+' 条评论';
     }
-    if (s.mode && (!s.index || api.sortBy?.id !== 'num')) {release(s);s.mode='';}
+    if (s.mode && !s.index) displayOnly(s);
+    else if (s.mode && api.sortBy?.id !== 'num') {release(s);s.mode='';s.checked=false;}
     // A new resource may reuse the same table. Never undo a manual choice
     // during scrolling, count refreshes, or incremental loading of that resource.
     const newList = scope && s.scope && scope !== s.scope;
     if (scope) s.scope = scope;
     if (newList) s.initialized = false;
-    const initializing = s.index && !s.initialized;
+    const loaded = [...s.ids].reduce((a,id)=>a+Number(counts.has(id)),0);
+    const initializing = s.index && !s.initialized && loaded>0;
+    if (!loaded && s.mode) restore(s);
     if (initializing) {
       s.initialized = true;
       sort(s,'desc');
     }
-    if (s.ids.size <= 500 || s.expand) s.ids.forEach(queued);
-    if (!initializing && s.mode && (replaced || (s.changed && !busy && !pending.size))) {
+    if (s.index || s.ids.size <= 500 || s.expand) s.ids.forEach(queued);
+    if (!initializing && s.mode && (replaced || (s.changed && !busy && (!pending.size || Date.now()<blockedUntil)))) {
       // Change the flag for a fresh native sort when async results arrive.
       s.changed=false;
       s.index.sortFn=s.compare;
@@ -286,7 +392,7 @@
     }
     if (s.mode) s.head.dataset.active=s.mode;
     else delete s.head.dataset.active;
-    const loaded = [...s.ids].reduce((a,id)=>a+Number(counts.has(id)),0);
+    audit(s);
     s.progress = '已获取 '+loaded+' / '+s.ids.size+' 首'+(hasMore?' · 当前列表':'');
     s.head.title = s.progress+'\n'+(s.index?'默认降序 · 点击切换顺序 · 右键刷新':'此表只支持显示评论数');
     s.head.style.cursor = s.index?'pointer':'default';
@@ -298,15 +404,24 @@
     for (const [root,s] of tables) if (!root.isConnected) {release(s);tables.delete(root);}
     for (const head of document.querySelectorAll('.thead .th-title')) {
       const root=head.closest('.thead').parentElement;
+      if (disabled.has(root)) continue;
       if (!root.offsetWidth) {
         const hidden = tables.get(root);
         if (hidden) hidden.initialized = false;
         continue;
       }
       const rows = [...root.querySelectorAll('.tbody .tr[data-log]')].filter(r=>r.querySelector('.td-title'));
-      if (rows.length) paint(root,head.parentElement,rows);
+      if (rows.length) {
+        try { paint(root,head.parentElement,rows); } catch { disableTable(root); }
+      }
     }
-    if (pending.size && !busy && Date.now() >= blockedUntil) drain();
+    if (pending.size && !busy && Date.now() >= blockedUntil) drain().catch(()=>{
+      busy=false;
+      pending.clear();
+      health.api='offline';
+      blockedUntil=Date.now()+30000;
+      schedule();
+    });
   }
   function schedule() { if (!timer && !stopped) {timer=true;queueMicrotask(scan);} }
   const observer = new MutationObserver(changes=>{
@@ -326,15 +441,15 @@
   listen(window,'resize',()=>{closeMenu();schedule();});
   listen(document,'scroll',closeMenu,true);
   listen(window,'pagehide',persist);
-  window[KEY] = { version:VERSION, dispose() {
+  window[KEY] = { version:VERSION, startup, health:()=>({...health}), dispose() {
     stopped=true;
     observer.disconnect();
     lifetime.abort();
     clearTimeout(persistTimer);
     persist(); closeMenu();
+    clearTimeout(warningTimer); warning?.remove();
     for (const s of tables.values()) {
-      if (s.mode) sort(s,'');
-      release(s);
+      restore(s);
       s.root.style.removeProperty('--ncr-strong');
     }
     document.querySelectorAll('.ncr-count').forEach(x=>x.remove());
