@@ -17,6 +17,7 @@ struct Failure: LocalizedError {
     var errorDescription: String? { text }
 }
 @MainActor func dialog(_ message: String, confirm: Bool = false) -> Bool {
+    _ = NSApplication.shared
     let box = NSAlert()
     box.messageText = title
     box.informativeText = message
@@ -87,124 +88,91 @@ func connect(_ port: Int, _ script: String) async throws -> Bool {
     }
     return false
 }
-@MainActor func launch() async throws -> NSRunningApplication? {
-    guard let target = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-          let file = Bundle.main.url(forResource:"rank",withExtension:"js") else {
-        throw Failure("未找到网易云音乐或评论排行组件。")
+
+// Use a short-lived helper only to install the table extension. The helper
+// never starts an AppKit application on the normal path.
+func attach(to pid: pid_t, port: Int) async throws {
+    guard let file = Bundle.main.url(forResource:"rank", withExtension:"js") else {
+        throw Failure("未找到评论排行组件。")
     }
     let script = try String(contentsOf:file, encoding:.utf8)
-    var app = NSRunningApplication.runningApplications(withBundleIdentifier:bundleID).first
-    var port: Int?
-    if let running = app {
-        port = try portOf(running.processIdentifier)
-        if port == nil {
-            guard dialog("网易云音乐正以普通模式运行。启用评论排行需要重新打开客户端，当前播放会中断。", confirm:true) else { return nil }
-            running.terminate()
-            for _ in 0..<60 where !running.isTerminated { try await Task.sleep(nanoseconds:200_000_000) }
-            guard running.isTerminated else { throw Failure("客户端尚未退出。请完成当前操作后重试。") }
-            app = nil
-        }
-    }
-    if app == nil {
-        let chosen = Int.random(in:49152...65534)
-        port = chosen
-        let config = NSWorkspace.OpenConfiguration()
-        config.arguments = ["--remote-debugging-address=127.0.0.1","--remote-debugging-port=\(chosen)"]
-        app = try await NSWorkspace.shared.openApplication(at:target, configuration:config)
-    }
-    guard let app, let port else { throw Failure("启动失败。") }
-    app.activate(options:[])
     let deadline = Date().addingTimeInterval(25)
     var last = "客户端未开放本机页面。"
-    while Date() < deadline && !app.isTerminated {
-        if try listening(app.processIdentifier, port) {
+    while Date() < deadline {
+        if kill(pid, 0) != 0 { return }
+        if try listening(pid,port), try portOf(pid) == port,
+           NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == bundleID {
             do {
-                if try await connect(port, script) { return app }
+                if try await connect(port,script) { return }
                 last = "未找到主界面。"
             } catch { last = error.localizedDescription }
         }
         try await Task.sleep(nanoseconds:350_000_000)
     }
-    throw Failure("评论列未加载。"+last+" 可退出网易云音乐后重试。")
+    throw Failure("评论列未加载。"+last+" 请退出网易云音乐后重试。")
 }
 
-// The pinned Dock item lives exactly as long as the enhanced client.
-// NSWorkspace delivers exit events without a polling loop or an open socket.
-@MainActor final class DockController: NSObject, NSApplicationDelegate {
-    private var client: NSRunningApplication?
-    private var attaching = false
-    private var quitting = false
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector:#selector(clientExited(_:)),
-            name:NSWorkspace.didTerminateApplicationNotification, object:nil)
-        attach()
+@MainActor func start() async throws {
+    let args = CommandLine.arguments
+    if args.count == 4 && args[1] == "--prepare" {
+        // The client does not reap children it did not create. Let launchd
+        // adopt the short-lived attachment worker before replacing this process.
+        let worker = Process()
+        worker.executableURL = Bundle.main.executableURL
+        worker.arguments = ["--attach", args[2], args[3]]
+        try worker.run()
+        return
     }
-
-    private func attach() {
-        guard !attaching, !quitting else { return }
-        attaching = true
-        Task { @MainActor in
-            defer { attaching = false }
-            do {
-                guard let running = try await launch(), !running.isTerminated else {
-                    NSApp.terminate(nil)
-                    return
-                }
-                client = running
-                running.activate(options:[])
-            } catch {
-                FileHandle.standardError.write(Data((error.localizedDescription+"\n").utf8))
-                _ = dialog(error.localizedDescription)
-                if client == nil || client?.isTerminated == true { NSApp.terminate(nil) }
-            }
+    if args.count == 4 && args[1] == "--attach" {
+        guard let pid = pid_t(args[2]), pid > 1, let port = Int(args[3]),
+              (49152...65534).contains(port) else { return }
+        try await attach(to:pid, port:port)
+        return
+    }
+    if let running = NSRunningApplication.runningApplications(withBundleIdentifier:bundleID).first {
+        if let port = try portOf(running.processIdentifier) {
+            running.activate(options:[])
+            try await attach(to:running.processIdentifier, port:port)
+            return
         }
+        guard dialog("网易云音乐正以普通模式运行。重新打开将中断当前播放。",confirm:true) else { return }
+        guard running.terminate() else { throw Failure("无法退出普通版网易云音乐。") }
+        for _ in 0..<60 where !running.isTerminated { try await Task.sleep(nanoseconds:200_000_000) }
+        guard running.isTerminated else { throw Failure("客户端尚未退出，请稍后重试。") }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard let client, !client.isTerminated, !attaching, !quitting else { return false }
-        // Send the standard reopen event as well, so a closed player window returns.
-        if let url = client.bundleURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.createsNewApplicationInstance = false
-            NSWorkspace.shared.openApplication(at:url, configuration:config, completionHandler:nil)
-        }
-        attach()
-        return false
+    guard let target = NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundleID),
+          let player = Bundle(url:target)?.executableURL, player.lastPathComponent == "NeteaseMusic",
+          let launcher = Bundle.main.executableURL,
+          Bundle.main.url(forResource:"rank",withExtension:"js") != nil else {
+        throw Failure("未找到网易云音乐或评论排行组件。")
     }
+    let port = Int.random(in:49152...65534)
+    let helper = Process()
+    helper.executableURL = launcher
+    helper.arguments = ["--prepare", String(getpid()), String(port)]
+    try helper.run()
+    helper.waitUntilExit()
+    guard helper.terminationStatus == 0 else { throw Failure("评论组件启动失败。") }
 
-    func applicationDidBecomeActive(_ notification: Notification) {
-        guard !attaching, !quitting, let client, !client.isTerminated else { return }
-        client.activate(options:[])
-    }
-
-    @objc private func clientExited(_ note: Notification) {
-        guard let exited = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              exited.processIdentifier == client?.processIdentifier else { return }
-        client = nil
-        if quitting { NSApp.reply(toApplicationShouldTerminate:true) }
-        else { NSApp.terminate(nil) }
-    }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let client, !client.isTerminated else { return .terminateNow }
-        if quitting { return .terminateLater }
-        guard client.terminate() else { return .terminateCancel }
-        quitting = true
-        // A cancelled quit in the music app should leave the Dock item active.
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds:12_000_000_000)
-            guard quitting else { return }
-            quitting = false
-            NSApp.reply(toApplicationShouldTerminate:client.isTerminated)
-        }
-        return .terminateLater
-    }
+    // Replace the launcher in place so the original Dock launch, foreground
+    // process and player share one PID. No change to the signed client bundle.
+    let parameters = [player.path, "--remote-debugging-address=127.0.0.1",
+                      "--remote-debugging-port=\(port)"]
+    var argv = parameters.map { strdup($0) } + [nil]
+    defer { for arg in argv { free(arg) } }
+    execv(player.path, &argv)
+    let reason = String(cString:strerror(errno))
+    throw Failure("网易云音乐启动失败。"+reason)
 }
 
-let application = NSApplication.shared
-let controller = MainActor.assumeIsolated { DockController() }
-application.delegate = controller
-application.setActivationPolicy(.regular)
-application.run()
+Task { @MainActor in
+    do { try await start() }
+    catch {
+        FileHandle.standardError.write(Data((error.localizedDescription+"\n").utf8))
+        _ = dialog(error.localizedDescription)
+        exit(1)
+    }
+    exit(0)
+}
+RunLoop.main.run()
