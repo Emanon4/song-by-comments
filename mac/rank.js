@@ -2,7 +2,7 @@
   'use strict';
   if (location.protocol !== 'orpheus:' || location.pathname !== '/app.html' || self !== top) return false;
   const KEY = '__seanNcmRank';
-  const VERSION = '1.3.0';
+  const VERSION = '1.3.1';
   if (window[KEY]?.version === VERSION) return VERSION;
   window[KEY]?.dispose();
   const tables = new Map(), counts = new Map(), attempted = new Set(), pending = new Set();

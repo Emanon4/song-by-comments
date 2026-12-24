@@ -66,7 +66,7 @@ func connect(_ port: Int, _ script: String) async throws -> String? {
     }
     defer { timeout.cancel() }
     let message: [String:Any] = ["id":1, "method":"Runtime.evaluate",
-        "params":["expression":"document.body && " + script,"returnByValue":true,"awaitPromise":true]]
+        "params":["expression":"document.readyState === 'complete' && document.body && " + script,"returnByValue":true,"awaitPromise":true]]
     let payload = try JSONSerialization.data(withJSONObject:message)
     try await sock.send(.string(String(decoding:payload,as:UTF8.self)))
     while case .string(let text) = try await sock.receive() {
@@ -110,8 +110,8 @@ func attach(to pid: pid_t, port: Int, version:String, changed:Bool) async throws
                     default: throw Failure("增强组件不兼容，已保留普通播放。")
                     }
                 }
-                last = "未找到主界面。"
-            } catch let error as Failure { throw error } catch { last = error.localizedDescription }
+                last = "客户端主界面尚未就绪。"
+            } catch { last = error.localizedDescription }
         }
         try await Task.sleep(nanoseconds:350_000_000)
     }
@@ -126,9 +126,9 @@ func attach(to pid: pid_t, port: Int, version:String, changed:Bool) async throws
     status.save()
     do { status.interface = try await attach(to:pid,port:port,version:status.client,changed:changed) }
     catch {
-        status.interface = "增强模式不可用，保留原版播放"
+        status.interface = "增强模式不可用，保留原版播放 " + error.localizedDescription
         status.save()
-        if kill(pid,0) == 0 { _ = choose(status.interface,error.localizedDescription,["好"]) }
+        if kill(pid,0) == 0 { _ = choose("增强模式不可用，保留原版播放",error.localizedDescription,["好"]) }
     }
     status.save()
     if kill(pid,0) == 0 { await checkUpdates(manual:false) }

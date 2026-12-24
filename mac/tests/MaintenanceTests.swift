@@ -27,7 +27,9 @@ import CryptoKit
         let data = try Data(contentsOf:zip)
         let digest = SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
         let asset = Release.Asset(name:zip.lastPathComponent,id:123,size:data.count,digest:"sha256:"+digest)
-        let release = Release(tag_name:"v1.3.0",draft:false,prerelease:false,assets:[asset])
+        let release = Release(tag_name:"v1.3.1",draft:false,prerelease:false,assets:[asset])
+        let upgrade = try release.newer(than:"1.3.0")
+        precondition(upgrade)
         var damaged = data
         damaged[0] ^= 1
         do {
