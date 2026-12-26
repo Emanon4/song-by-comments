@@ -24,8 +24,8 @@ cat > "$contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.sean.NCMCommentRank</string>
 <key>CFBundleName</key><string>网易云音乐·评论排行</string>
 <key>CFBundleExecutable</key><string>NCMCommentRank</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>1.3.1</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>1.3.2</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST

@@ -148,6 +148,12 @@ enum Updater {
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath:path)
         p.arguments = args
+        // Dock launches can inherit a C locale. Keep Chinese archive entries intact.
+        if path == "/usr/bin/tar" {
+            var env = ProcessInfo.processInfo.environment
+            env["LC_ALL"] = "en_US.UTF-8"
+            p.environment = env
+        }
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         try p.run()
@@ -256,7 +262,7 @@ enum Updater {
         _ = choose("更新已安装","下次从增强入口启动将使用 \(release.version)。",["好"])
     } catch {
         status.checked = Date()
-        status.update = installing ? "安装未完成" : "更新检查未完成"
+        status.update = (installing ? "安装未完成 " : "更新检查未完成 ") + error.localizedDescription
         status.save()
         if manual || installing { _ = choose(status.update,error.localizedDescription,["好"]) }
     }
